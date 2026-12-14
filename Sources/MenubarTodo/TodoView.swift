@@ -5,10 +5,9 @@ struct TodoView: View {
     @ObservedObject var store: TodoStore
     @ObservedObject var updater: Updater
     @State private var draft = ""
-    @State private var dragging: UUID?
     @State private var dragY: CGFloat = 0
     @State private var grabOffset: CGFloat = 0
-    @State private var rowHeights: [UUID: CGFloat] = [:]
+    @State private var rowHeights: [ListRow.ID: CGFloat] = [:]
     /// Where the cursor is during a drag, measured from the top of the visible part of the list.
     @State private var pointerY: CGFloat = 0
     @State private var autoScroll = AutoScroller()
@@ -42,20 +41,17 @@ struct TodoView: View {
             } else {
                 ScrollView {
                     VStack(spacing: 0) {
-                        ForEach(store.orderedItems) { item in
-                            let isGoal = item.id == store.goalID
-                            let isDragging = dragging == item.id
-                            TodoRow(item: item, isGoal: isGoal, store: store)
-                                .background(GeometryReader { g in
-                                    Color.clear.preference(key: RowHeightsKey.self, value: [item.id: g.size.height])
-                                })
-                                .background(isDragging ? Color.white : Color.clear)
-                                .shadow(color: .black.opacity(isDragging ? 0.12 : 0), radius: 4, y: 1)
-                                .offset(y: isDragging ? draggedRowTop(item.id) - layoutMinY(item.id) : 0)
-                                .zIndex(isDragging ? 1 : 0)
-                                // The dragged row tracks the cursor exactly; only the others animate.
-                                .transaction { if isDragging { $0.animation = nil } }
-                                .gesture(reorderGesture(item.id), including: isGoal || store.editingID == item.id ? .subviews : .all)
+                        ForEach(store.rows) { row in
+                            Group {
+                                switch row {
+                                case .item(let item): itemRow(item)
+                                case .header(let section): SectionHeader(section: section, store: store)
+                                }
+                            }
+                            .background(GeometryReader { g in
+                                Color.clear.preference(key: RowHeightsKey.self, value: [row.id: g.size.height])
+                            })
+                            .zIndex(row.id == draggedRow ? 1 : 0)
                         }
                     }
                     .id(listGeneration)
@@ -91,35 +87,50 @@ struct TodoView: View {
 extension TodoView {
     private var listPadding: CGFloat { 4 }
 
+    private var draggedRow: ListRow.ID? { store.draggingID.map(ListRow.ID.item) }
+
+    private func itemRow(_ item: TodoItem) -> some View {
+        let isGoal = item.id == store.goalID
+        let isDragging = store.draggingID == item.id
+        return TodoRow(item: item, isGoal: isGoal, store: store)
+            .background(isDragging ? Color.white : Color.clear)
+            .shadow(color: .black.opacity(isDragging ? 0.12 : 0), radius: 4, y: 1)
+            .offset(y: isDragging ? draggedRowTop(item.id) - layoutMinY(.item(item.id)) : 0)
+            // The dragged row tracks the cursor exactly; only the others animate.
+            .transaction { if isDragging { $0.animation = nil } }
+            .gesture(reorderGesture(item.id), including: isGoal || store.editingID == item.id ? .subviews : .all)
+    }
+
     /// The dragged row follows the cursor but stays inside the visible part of the list.
     private func draggedRowTop(_ id: UUID) -> CGFloat {
         let top = dragY - grabOffset
         guard let scroller = autoScroll.scrollView else { return top }
         let visibleTop = scroller.offset - listPadding
-        let visibleBottom = visibleTop + scroller.visibleHeight - (rowHeights[id] ?? 0)
+        let visibleBottom = visibleTop + scroller.visibleHeight - (rowHeights[.item(id)] ?? 0)
         return min(max(top, visibleTop), max(visibleTop, visibleBottom))
     }
 
     /// Where a row sits in the list given the current order (computed from row
     /// heights rather than measured, so it's correct the instant the order changes).
-    private func layoutMinY(_ id: UUID) -> CGFloat {
+    private func layoutMinY(_ id: ListRow.ID) -> CGFloat {
         var y: CGFloat = 0
-        for item in store.orderedItems {
-            if item.id == id { return y }
-            y += rowHeights[item.id] ?? 0
+        for row in store.rows {
+            if row.id == id { return y }
+            y += rowHeights[row.id] ?? 0
         }
         return y
     }
 
-    /// Drag a row up or down; it swaps with a neighbour once the cursor passes that neighbour's middle.
+    /// Drag a row up or down; it moves past another row, or into a section, once the cursor crosses
+    /// the middle of that row or header.
     private func reorderGesture(_ id: UUID) -> some Gesture {
         DragGesture(minimumDistance: 4, coordinateSpace: .named("viewport"))
             .updating($reorderActive) { _, active, _ in active = true }
             .onChanged { value in
                 pointerY = value.location.y
-                if dragging != id {
-                    dragging = id
-                    grabOffset = listY(value.startLocation.y) - layoutMinY(id)
+                if store.draggingID != id {
+                    store.draggingID = id
+                    grabOffset = listY(value.startLocation.y) - layoutMinY(.item(id))
                     autoScroll.start { autoScrollTick(id) }
                 }
                 followPointer(id)
@@ -129,8 +140,8 @@ extension TodoView {
 
     private func endDrag() {
         autoScroll.stop()
-        guard dragging != nil else { return }
-        withAnimation(.easeOut(duration: 0.15)) { dragging = nil }
+        guard store.draggingID != nil else { return }
+        withAnimation(.easeOut(duration: 0.15)) { store.draggingID = nil }
     }
 
     /// Converts a height in the visible part of the list to one in the whole list.
@@ -138,20 +149,20 @@ extension TodoView {
         viewportY + (autoScroll.scrollView?.offset ?? 0) - listPadding
     }
 
-    /// Moves the dragged row to the cursor, swapping it past any neighbour whose middle the cursor has crossed.
+    /// Moves the dragged row to the cursor, and past the furthest row whose middle the cursor has crossed.
     private func followPointer(_ id: UUID) {
         let visibleHeight = autoScroll.scrollView?.visibleHeight ?? .greatestFiniteMagnitude
         let y = listY(min(max(pointerY, 0), visibleHeight))
         dragY = listY(pointerY)
 
-        let order = store.orderedItems.map(\.id)
-        guard let from = order.firstIndex(of: id) else { return }
-        for (index, other) in order.enumerated() where other != id && other != store.goalID {
-            let mid = layoutMinY(other) + (rowHeights[other] ?? 0) / 2
-            if (index > from && y > mid) || (index < from && y < mid) {
-                withAnimation(.easeInOut(duration: 0.15)) { store.move(id, toPositionOf: other) }
-                break
-            }
+        let rows = store.rows.map(\.id)
+        guard let from = rows.firstIndex(of: .item(id)) else { return }
+        func middle(_ row: ListRow.ID) -> CGFloat { layoutMinY(row) + (rowHeights[row] ?? 0) / 2 }
+        let goal = store.goalID.map(ListRow.ID.item)
+        if let target = rows[..<from].first(where: { $0 != goal && y < middle($0) }) {
+            withAnimation(.easeInOut(duration: 0.15)) { store.move(id, past: target, down: false) }
+        } else if let target = rows[(from + 1)...].last(where: { y > middle($0) }) {
+            withAnimation(.easeInOut(duration: 0.15)) { store.move(id, past: target, down: true) }
         }
     }
 
@@ -164,7 +175,7 @@ extension TodoView {
             listGeneration += 1 // rebuilds the rows, which drops SwiftUI's stuck drag
             return
         }
-        guard dragging == id, let scroller = autoScroll.scrollView else { return }
+        guard store.draggingID == id, let scroller = autoScroll.scrollView else { return }
         let zone: CGFloat = 28
         let maxStep: CGFloat = 6 // points per frame
         let height = scroller.visibleHeight
@@ -246,9 +257,35 @@ private struct EnclosingScrollView: NSViewRepresentable {
 }
 
 private struct RowHeightsKey: PreferenceKey {
-    static let defaultValue: [UUID: CGFloat] = [:]
-    static func reduce(value: inout [UUID: CGFloat], nextValue: () -> [UUID: CGFloat]) {
+    static let defaultValue: [ListRow.ID: CGFloat] = [:]
+    static func reduce(value: inout [ListRow.ID: CGFloat], nextValue: () -> [ListRow.ID: CGFloat]) {
         value.merge(nextValue()) { $1 }
+    }
+}
+
+/// A section's name with a chevron; clicking it collapses or expands the section.
+private struct SectionHeader: View {
+    let section: TodoSection
+    @ObservedObject var store: TodoStore
+
+    var body: some View {
+        let collapsed = store.collapsed.contains(section)
+        Button { store.toggleCollapsed(section) } label: {
+            HStack(spacing: 3) {
+                Text(section.rawValue)
+                    .font(.system(size: 11, weight: .bold))
+                Image(systemName: collapsed ? "chevron.right" : "chevron.down")
+                    .font(.system(size: 8, weight: .bold))
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 14)
+            .padding(.top, 8)
+            .padding(.bottom, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(collapsed ? "collapsed" : "expanded")
     }
 }
 
@@ -259,10 +296,8 @@ private struct TodoRow: View {
     @State private var hovering = false
     /// The text while it's being edited, so the row grows as you type.
     @State private var editText = ""
-    /// Where the title was clicked, to put the caret there.
-    @State private var clickPoint: CGPoint?
-    /// Bumped by a double click, which selects the whole title.
-    @State private var selectAllRequest = 0
+    /// The last click on the title: where it was, and whether it was a single, double or triple click.
+    @State private var click = TitleClick()
 
     private var editing: Bool { store.editingID == item.id }
 
@@ -278,17 +313,18 @@ private struct TodoRow: View {
             .buttonStyle(.plain)
 
             // One click edits with the caret where you clicked; the field itself takes clicks only while editing.
-            TitleField(title: item.title, text: $editText, editing: editing, clickPoint: clickPoint,
-                       selectAllRequest: selectAllRequest,
+            TitleField(title: item.title, text: $editText, editing: editing, click: click,
                        font: .systemFont(ofSize: 13, weight: isGoal ? .semibold : .regular),
                        done: item.done, onCommit: commitEdit)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
                 .onTapGesture(coordinateSpace: .local) { location in
-                    // A fast double click's second click can arrive here before the field has taken focus.
-                    if (NSApp.currentEvent?.clickCount ?? 1) >= 2 { selectAllRequest += 1 }
+                    // A fast double or triple click's later clicks can arrive here before the field has taken focus.
+                    let count = NSApp.currentEvent?.clickCount ?? 1
+                    if !editing || count >= 2 {
+                        click = TitleClick(number: click.number + 1, count: count, point: location)
+                    }
                     guard !editing else { return }
-                    clickPoint = location
                     editText = item.title
                     store.editingID = item.id
                 }
@@ -327,13 +363,18 @@ private struct TodoRow: View {
     }
 }
 
+private struct TitleClick {
+    var number = 0 // goes up with each click, to tell them apart
+    var count = 1
+    var point = CGPoint.zero
+}
+
 /// A row's title: wraps onto as many lines as it needs, and edits in place, growing as you type.
 private struct TitleField: NSViewRepresentable {
     let title: String
     @Binding var text: String
     let editing: Bool
-    let clickPoint: CGPoint?
-    let selectAllRequest: Int
+    let click: TitleClick
     let font: NSFont
     let done: Bool
     let onCommit: (String) -> Void
@@ -377,26 +418,23 @@ private struct TitleField: NSViewRepresentable {
         field.isSelectable = editing
 
         if editing {
-            if let editor = field.currentEditor() as? NSTextView {
-                context.coordinator.applySelectAll(editor)
+            if field.currentEditor() != nil {
+                // After this update: finding the clicked word lays out the text, which SwiftUI can't have mid-update.
+                DispatchQueue.main.async {
+                    guard let editor = field.currentEditor() as? NSTextView else { return }
+                    context.coordinator.applyClick(to: editor, in: field)
+                }
                 return
             }
             guard !context.coordinator.focusing else { return }
             field.attributedStringValue = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: NSColor.labelColor])
             // Focus after this update: ending another row's edit changes the store.
             context.coordinator.focusing = true
-            let point = clickPoint
             DispatchQueue.main.async {
                 context.coordinator.focusing = false
                 guard let window = field.window, field.currentEditor() == nil, window.makeFirstResponder(field),
                       let editor = field.currentEditor() as? NSTextView else { return }
-                if context.coordinator.applySelectAll(editor) { return }
-                var location = (editor.string as NSString).length
-                if let point {
-                    let inField = NSPoint(x: point.x, y: field.isFlipped ? point.y : field.bounds.height - point.y)
-                    location = editor.characterIndexForInsertion(at: editor.convert(inField, from: field))
-                }
-                editor.setSelectedRange(NSRange(location: location, length: 0))
+                context.coordinator.applyClick(to: editor, in: field)
             }
         } else {
             var attributes: [NSAttributedString.Key: Any] = [
@@ -428,20 +466,32 @@ private struct TitleField: NSViewRepresentable {
         var parent: TitleField
         var cancelled = false
         var focusing = false
-        private var appliedSelectAll = 0
-
-        /// Selects the whole title if a double click asked for it since the last time.
-        @discardableResult
-        func applySelectAll(_ editor: NSTextView) -> Bool {
-            guard parent.selectAllRequest != appliedSelectAll else { return false }
-            appliedSelectAll = parent.selectAllRequest
-            editor.selectAll(nil)
-            return true
-        }
+        private var appliedClick: Int
 
         init(_ parent: TitleField) {
             self.parent = parent
-            appliedSelectAll = parent.selectAllRequest
+            appliedClick = parent.click.number
+        }
+
+        /// Does what the row's latest click asks, once: places the caret, selects the word (double click)
+        /// or selects the whole title (triple click). Clicks on a focused field go to the editor itself.
+        func applyClick(to editor: NSTextView, in field: NSTextField) {
+            let click = parent.click
+            guard click.number != appliedClick else { return }
+            appliedClick = click.number
+            if click.count >= 3 { return editor.selectAll(nil) }
+
+            let inField = NSPoint(x: click.point.x, y: field.isFlipped ? click.point.y : field.bounds.height - click.point.y)
+            let point = editor.convert(inField, from: field)
+            let caret = editor.characterIndexForInsertion(at: point)
+            let length = (editor.string as NSString).length
+            guard click.count == 2, length > 0, let window = editor.window else {
+                return editor.setSelectedRange(NSRange(location: caret, length: 0))
+            }
+            // The letter under the cursor; the caret position can be on the far side of it, in the next word.
+            let letter = editor.characterIndex(for: window.convertPoint(toScreen: editor.convert(point, to: nil)))
+            let index = min(letter == NSNotFound ? caret : letter, length - 1)
+            editor.setSelectedRange(editor.selectionRange(forProposedRange: NSRange(location: index, length: 0), granularity: .selectByWord))
         }
 
         func controlTextDidChange(_ note: Notification) {
@@ -478,12 +528,8 @@ final class TitleTextField: NSTextField {
     override var acceptsFirstResponder: Bool { interactive && super.acceptsFirstResponder }
 }
 
-/// The field editor for row titles: a double click selects the whole title rather than one word.
+/// The field editor for row titles.
 final class TitleFieldEditor: NSTextView {
-    override func mouseDown(with event: NSEvent) {
-        if event.clickCount >= 2 { selectAll(nil) } else { super.mouseDown(with: event) }
-    }
-
     // Paste multi-line text as one line (as a normal insert, so ⌘Z undoes it).
     override func paste(_ sender: Any?) {
         guard let text = NSPasteboard.general.string(forType: .string) else { return super.paste(sender) }

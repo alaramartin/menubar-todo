@@ -1,10 +1,36 @@
 import Foundation
 import Combine
 
+/// The named groups below the unsorted tasks, in display order.
+enum TodoSection: String, Codable, CaseIterable {
+    case focus
+    case longTerm = "long-term"
+}
+
 struct TodoItem: Identifiable, Codable, Equatable {
     var id = UUID()
     var title: String
     var done = false
+    /// nil means unsorted.
+    var section: TodoSection?
+}
+
+/// One line of the popup's list: a task or a section's header.
+enum ListRow: Identifiable, Equatable {
+    case item(TodoItem)
+    case header(TodoSection)
+
+    enum ID: Hashable {
+        case item(UUID)
+        case header(TodoSection)
+    }
+
+    var id: ID {
+        switch self {
+        case .item(let item): .item(item.id)
+        case .header(let section): .header(section)
+        }
+    }
 }
 
 /// Holds the checklist and the goal, and writes them to disk on every change
@@ -14,6 +40,9 @@ final class TodoStore: ObservableObject {
     @Published var items: [TodoItem] = [] { didSet { save() } }
     /// The one item marked as the top goal (shown in the middle of the menu bar).
     @Published var goalID: UUID? { didSet { save() } }
+    @Published var collapsed: Set<TodoSection> = [] { didSet { save() } }
+    /// The item being dragged in the popup (not saved).
+    @Published var draggingID: UUID?
     /// The item currently being renamed in the popup (not saved).
     @Published var editingID: UUID?
 
@@ -30,10 +59,19 @@ final class TodoStore: ObservableObject {
 
     var goal: TodoItem? { items.first { $0.id == goalID } }
 
-    /// Goal first, then everything else in the order it was added.
-    var orderedItems: [TodoItem] {
-        guard let goal else { return items }
-        return [goal] + items.filter { $0.id != goal.id }
+    /// The list as shown: the goal, the unsorted tasks, then each section's header and tasks.
+    /// A collapsed section hides its tasks, except one that's being dragged.
+    var rows: [ListRow] {
+        let others = items.filter { $0.id != goalID }
+        var rows = (goal.map { [$0] } ?? []).map(ListRow.item)
+        rows += others.filter { $0.section == nil }.map(ListRow.item)
+        for section in TodoSection.allCases {
+            rows.append(.header(section))
+            rows += others
+                .filter { $0.section == section && (!collapsed.contains(section) || $0.id == draggingID) }
+                .map(ListRow.item)
+        }
+        return rows
     }
 
     /// Titles are one line (pasted text can bring line breaks along), trimmed.
@@ -58,12 +96,29 @@ final class TodoStore: ObservableObject {
         items[i].title = trimmed
     }
 
-    /// Moves an item into another item's place (used while dragging to reorder).
-    func move(_ id: UUID, toPositionOf target: UUID) {
-        guard id != target, target != goalID,
-              let from = items.firstIndex(where: { $0.id == id }),
-              let to = items.firstIndex(where: { $0.id == target }) else { return }
-        items.insert(items.remove(at: from), at: to)
+    /// Moves an item to just below (`down`) or just above another row, joining the section it lands in.
+    func move(_ id: UUID, past row: ListRow.ID, down: Bool) {
+        var list = items // edited as a copy, so the file is saved once
+        guard let from = list.firstIndex(where: { $0.id == id }) else { return }
+        var item = list.remove(at: from)
+        switch row {
+        case .item(let target):
+            guard target != goalID, let to = list.firstIndex(where: { $0.id == target }) else { return }
+            item.section = list[to].section
+            list.insert(item, at: down ? to + 1 : to)
+        case .header(let section) where down:
+            item.section = section
+            list.insert(item, at: 0)
+        case .header(let section):
+            // Above a header is the end of the group before it.
+            item.section = TodoSection.allCases.prefix { $0 != section }.last
+            list.append(item)
+        }
+        items = list
+    }
+
+    func toggleCollapsed(_ section: TodoSection) {
+        collapsed.formSymmetricDifference([section])
     }
 
     func delete(_ id: UUID) {
@@ -80,6 +135,7 @@ final class TodoStore: ObservableObject {
     private struct Snapshot: Codable {
         var items: [TodoItem]
         var goalID: UUID?
+        var collapsed: Set<TodoSection>?
     }
 
     private func load() {
@@ -88,6 +144,7 @@ final class TodoStore: ObservableObject {
         loading = true
         items = snap.items
         goalID = snap.goalID
+        collapsed = snap.collapsed ?? []
         loading = false
     }
 
@@ -95,7 +152,7 @@ final class TodoStore: ObservableObject {
         guard !loading else { return }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted]
-        guard let data = try? encoder.encode(Snapshot(items: items, goalID: goalID)) else { return }
+        guard let data = try? encoder.encode(Snapshot(items: items, goalID: goalID, collapsed: collapsed)) else { return }
         // Atomic write so a crash or power loss mid-save can't corrupt the file.
         try? data.write(to: fileURL, options: .atomic)
     }
