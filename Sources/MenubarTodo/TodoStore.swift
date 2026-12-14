@@ -4,6 +4,7 @@ import Combine
 /// The named groups below the unsorted tasks, in display order.
 enum TodoSection: String, Codable, CaseIterable {
     case focus
+    case later
     case longTerm = "long-term"
 }
 
